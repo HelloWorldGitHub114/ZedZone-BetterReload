@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Il2CppInterop.Runtime.InteropTypes;
+using UnityEngine;
 using NativeInventoryList = Il2CppSystem.Collections.Generic.List<InventoryData>;
 
 namespace ZedZone.BetterReload
@@ -12,6 +13,10 @@ namespace ZedZone.BetterReload
     {
         private const int MaxNestDepth = 12;
         private const int MaxMagazineFits = 2048;
+
+        // 按帧缓存本地玩家 CharacterData 指针，O(1) 剔除全图 AI/GOAP NPC 钩子触发。
+        private static int _localPlayerFrame = -1;
+        private static IntPtr _localPlayerDataPtr;
 
         // 只缓存物品定义的判断结果。库存、弹量和 IL2CPP 对象仍以本次调用为准。
         private static IntPtr _itemManagerPtr;
@@ -34,6 +39,42 @@ namespace ZedZone.BetterReload
         internal static IntPtr Key(Il2CppObjectBase obj)
         {
             return obj == null ? IntPtr.Zero : obj.Pointer;
+        }
+
+        /// <summary>
+        /// 按帧缓存判定当前 CharacterData 是否属于本地玩家，避免 AI NPC 频繁触发子背包扫描。
+        /// 本地玩家尚未绑定时允许本帧后续重试，并在角色切换时主动失效。
+        /// </summary>
+        internal static bool IsLocalPlayerCharacterData(CharacterData characterData)
+        {
+            if (characterData == null) return false;
+            IntPtr ptr = characterData.Pointer;
+            if (ptr == IntPtr.Zero) return false;
+
+            int frame = Time.frameCount;
+            if (frame != _localPlayerFrame || _localPlayerDataPtr == IntPtr.Zero)
+            {
+                var player = Plugin.GetGameController()?.playerCharacter;
+                var localData = player != null ? player.characterData : null;
+                IntPtr localPtr = localData != null ? localData.Pointer : IntPtr.Zero;
+                _localPlayerDataPtr = localPtr;
+                _localPlayerFrame = localPtr != IntPtr.Zero ? frame : -1;
+            }
+
+            return _localPlayerDataPtr != IntPtr.Zero && ptr == _localPlayerDataPtr;
+        }
+
+        internal static void InvalidateLocalPlayerCache()
+        {
+            _localPlayerFrame = -1;
+            _localPlayerDataPtr = IntPtr.Zero;
+        }
+
+        internal static void ClearAllCaches()
+        {
+            ClearMetadataCache();
+            InvalidateLocalPlayerCache();
+            _itemManagerPtr = IntPtr.Zero;
         }
 
         /// <summary>
@@ -148,38 +189,9 @@ namespace ZedZone.BetterReload
             return isAmmo;
         }
 
-        private static bool HasNestedInventory(InventoryData inventory)
-        {
-            var items = inventory?.itemList;
-            if (items == null) return false;
-
-            for (int i = 0, count = items.Count; i < count; i++)
-            {
-                if (items[i]?.inventoryData != null)
-                    return true;
-            }
-            return false;
-        }
-
-        private static bool HasNestedInventory(NativeInventoryList carried, CharacterData characterData)
-        {
-            bool hasCarried = false;
-            if (carried != null)
-            {
-                for (int i = 0, count = carried.Count; i < count; i++)
-                {
-                    var inventory = carried[i];
-                    if (inventory == null) continue;
-                    hasCarried = true;
-                    if (HasNestedInventory(inventory))
-                        return true;
-                }
-            }
-            return !hasCarried && HasNestedInventory(characterData.inventoryData);
-        }
-
         /// <summary>
-        /// 向原版结果列表补充子背包内同 ID 弹药；通过指针集合去重，不会与已有套包模组重复计数。
+        /// 向原版结果列表补充全部随身携带容器（含任意层级子背包与独立装备容器）中的同 ID 弹药。
+        /// CharacterData.GetCarriedInventoryList 已返回父先子后的展开容器列表，单趟遍历并按物品指针与原版结果去重。
         /// </summary>
         internal static int AppendNestedAmmoItems(
             CharacterData characterData,
@@ -190,40 +202,28 @@ namespace ZedZone.BetterReload
                 return 0;
 
             var carried = GetCarriedList(characterData);
-            // 普通背包的散弹已由原版统计；没有子容器时无需收集库存或给结果去重。
-            if (!HasNestedInventory(carried, characterData)) return 0;
-
             var scratch = RentScratch();
             try
             {
-                for (int i = 0, count = result.Count; i < count; i++)
-                {
-                    IntPtr ptr = Key(result[i]);
-                    if (ptr != IntPtr.Zero) scratch.Seen.Add(ptr);
-                }
-
+                var visited = scratch.Visited;
+                var seen = scratch.Seen;
+                bool seenInitialized = false;
+                bool hasCarried = false;
                 int added = 0;
-                var inventories = scratch.Inventories;
-                CollectCarriedInventories(carried, characterData, inventories, scratch.Visited);
-                for (int i = 0; i < inventories.Count; i++)
+
+                if (carried != null)
                 {
-                    var items = inventories[i].itemList;
-                    if (items == null) continue;
-
-                    for (int j = 0, count = items.Count; j < count; j++)
+                    for (int i = 0, count = carried.Count; i < count; i++)
                     {
-                        var item = items[j];
-                        if (item == null || item.itemId != itemId || item.itemNumberFloat <= 0f)
-                            continue;
-
-                        IntPtr ptr = Key(item);
-                        if (ptr != IntPtr.Zero && scratch.Seen.Add(ptr))
-                        {
-                            result.Add(item);
-                            added++;
-                        }
+                        var inv = carried[i];
+                        if (inv == null) continue;
+                        hasCarried = true;
+                        added += CollectAmmoRecursive(inv, itemId, result, visited, seen, ref seenInitialized, 0);
                     }
                 }
+
+                if (!hasCarried && characterData.inventoryData != null)
+                    added += CollectAmmoRecursive(characterData.inventoryData, itemId, result, visited, seen, ref seenInitialized, 0);
 
                 return added;
             }
@@ -231,6 +231,58 @@ namespace ZedZone.BetterReload
             {
                 ReturnScratch(scratch);
             }
+        }
+
+        private static int CollectAmmoRecursive(
+            InventoryData inv,
+            int itemId,
+            Il2CppSystem.Collections.Generic.List<ItemData> result,
+            HashSet<IntPtr> visited,
+            HashSet<IntPtr> seen,
+            ref bool seenInitialized,
+            int depth)
+        {
+            if (inv == null || depth > MaxNestDepth) return 0;
+            IntPtr invPtr = Key(inv);
+            if (invPtr == IntPtr.Zero || !visited.Add(invPtr)) return 0;
+
+            var items = inv.itemList;
+            if (items == null) return 0;
+
+            int added = 0;
+            for (int i = 0, count = items.Count; i < count; i++)
+            {
+                var item = items[i];
+                if (item == null) continue;
+
+                if (item.itemId == itemId && item.itemNumberFloat > 0f)
+                {
+                    if (!seenInitialized)
+                    {
+                        for (int r = 0, rCount = result.Count; r < rCount; r++)
+                        {
+                            IntPtr ep = Key(result[r]);
+                            if (ep != IntPtr.Zero) seen.Add(ep);
+                        }
+                        seenInitialized = true;
+                    }
+
+                    IntPtr ptr = Key(item);
+                    if (ptr != IntPtr.Zero && seen.Add(ptr))
+                    {
+                        result.Add(item);
+                        added++;
+                    }
+                }
+
+                var child = item.inventoryData;
+                if (child != null && depth < MaxNestDepth)
+                {
+                    added += CollectAmmoRecursive(child, itemId, result, visited, seen, ref seenInitialized, depth + 1);
+                }
+            }
+
+            return added;
         }
 
         /// <summary>
@@ -243,17 +295,58 @@ namespace ZedZone.BetterReload
             IntPtr targetPtr = Key(target);
             if (targetPtr == IntPtr.Zero) return null;
 
-            var inventories = CollectCarriedInventories(characterData);
-            for (int i = 0; i < inventories.Count; i++)
+            var scratch = RentScratch();
+            try
             {
-                var inv = inventories[i];
-                var items = inv.itemList;
-                if (items == null) continue;
-
-                for (int j = 0; j < items.Count; j++)
+                var carried = GetCarriedList(characterData);
+                bool hasCarried = false;
+                if (carried != null)
                 {
-                    if (Key(items[j]) == targetPtr)
-                        return inv;
+                    for (int i = 0, count = carried.Count; i < count; i++)
+                    {
+                        var top = carried[i];
+                        if (top == null) continue;
+                        hasCarried = true;
+                        var found = FindOwnerInSubtree(top, targetPtr, scratch.Visited, 0);
+                        if (found != null) return found;
+                    }
+                }
+
+                if (!hasCarried)
+                    return FindOwnerInSubtree(characterData.inventoryData, targetPtr, scratch.Visited, 0);
+
+                return null;
+            }
+            finally
+            {
+                ReturnScratch(scratch);
+            }
+        }
+
+        private static InventoryData FindOwnerInSubtree(
+            InventoryData inv,
+            IntPtr targetPtr,
+            HashSet<IntPtr> visited,
+            int depth)
+        {
+            if (inv == null || depth > MaxNestDepth) return null;
+            IntPtr ptr = Key(inv);
+            if (ptr == IntPtr.Zero || !visited.Add(ptr)) return null;
+
+            var items = inv.itemList;
+            if (items == null) return null;
+
+            for (int i = 0, count = items.Count; i < count; i++)
+            {
+                var item = items[i];
+                if (item == null) continue;
+                if (Key(item) == targetPtr) return inv;
+
+                var child = item.inventoryData;
+                if (child != null)
+                {
+                    var found = FindOwnerInSubtree(child, targetPtr, visited, depth + 1);
+                    if (found != null) return found;
                 }
             }
 
@@ -270,10 +363,49 @@ namespace ZedZone.BetterReload
             IntPtr targetPtr = Key(targetInventory);
             if (targetPtr == IntPtr.Zero) return false;
 
-            var inventories = CollectCarriedInventories(characterData);
-            for (int i = 0; i < inventories.Count; i++)
+            var scratch = RentScratch();
+            try
             {
-                if (Key(inventories[i]) == targetPtr)
+                var carried = GetCarriedList(characterData);
+                bool hasCarried = false;
+                if (carried != null)
+                {
+                    for (int i = 0, count = carried.Count; i < count; i++)
+                    {
+                        var top = carried[i];
+                        if (top == null) continue;
+                        hasCarried = true;
+                        if (ContainsInventoryInSubtree(top, targetPtr, scratch.Visited, 0))
+                            return true;
+                    }
+                }
+
+                return !hasCarried && ContainsInventoryInSubtree(characterData.inventoryData, targetPtr, scratch.Visited, 0);
+            }
+            finally
+            {
+                ReturnScratch(scratch);
+            }
+        }
+
+        private static bool ContainsInventoryInSubtree(
+            InventoryData inv,
+            IntPtr targetPtr,
+            HashSet<IntPtr> visited,
+            int depth)
+        {
+            if (inv == null || depth > MaxNestDepth) return false;
+            IntPtr ptr = Key(inv);
+            if (ptr == IntPtr.Zero || !visited.Add(ptr)) return false;
+            if (ptr == targetPtr) return true;
+
+            var items = inv.itemList;
+            if (items == null) return false;
+
+            for (int i = 0, count = items.Count; i < count; i++)
+            {
+                var child = items[i]?.inventoryData;
+                if (child != null && ContainsInventoryInSubtree(child, targetPtr, visited, depth + 1))
                     return true;
             }
 
@@ -290,7 +422,7 @@ namespace ZedZone.BetterReload
         }
 
         /// <summary>
-        /// 统计角色所有随身容器（含多层套包）中兼容指定武器的备用弹匣内已装填的子弹总数（按指针去重）。
+        /// 单趟递归统计角色所有随身容器（含多层套包）中兼容指定武器的备用弹匣内已装填的子弹总数（按指针去重）。
         /// </summary>
         internal static int CountCompatibleMagazineAmmo(BasicCharacterController character, ItemAttr_RangedWeapon weaponAttr)
         {
@@ -307,26 +439,23 @@ namespace ZedZone.BetterReload
             {
                 int total = 0;
                 IntPtr weaponAttrPtr = weaponAttr.Pointer;
-                var inventories = scratch.Inventories;
-                CollectCarriedInventories(GetCarriedList(characterData), characterData, inventories, scratch.Visited);
-                for (int i = 0; i < inventories.Count; i++)
+                var carried = GetCarriedList(characterData);
+                bool hasCarried = false;
+
+                if (carried != null)
                 {
-                    var items = inventories[i].itemList;
-                    if (items == null) continue;
-
-                    for (int j = 0, count = items.Count; j < count; j++)
+                    for (int i = 0, count = carried.Count; i < count; i++)
                     {
-                        var item = items[j];
-                        if (item == null || !IsCompatibleMagazine(itemMgr, item.itemId, weaponAttr, weaponAttrPtr))
-                            continue;
-
-                        IntPtr ptr = Key(item);
-                        if (ptr == IntPtr.Zero || !scratch.Seen.Add(ptr)) continue;
-
-                        int loaded = ItemData.GetMagazineAmmoNumber(item);
-                        if (loaded > 0)
-                            total += loaded;
+                        var top = carried[i];
+                        if (top == null) continue;
+                        hasCarried = true;
+                        total += CountCompatibleMagazineAmmoRecursive(top, itemMgr, weaponAttr, weaponAttrPtr, scratch.Visited, scratch.Seen, 0);
                     }
+                }
+
+                if (!hasCarried)
+                {
+                    total += CountCompatibleMagazineAmmoRecursive(characterData.inventoryData, itemMgr, weaponAttr, weaponAttrPtr, scratch.Visited, scratch.Seen, 0);
                 }
 
                 return total;
@@ -335,6 +464,49 @@ namespace ZedZone.BetterReload
             {
                 ReturnScratch(scratch);
             }
+        }
+
+        private static int CountCompatibleMagazineAmmoRecursive(
+            InventoryData inv,
+            ItemManager itemMgr,
+            ItemAttr_RangedWeapon weaponAttr,
+            IntPtr weaponAttrPtr,
+            HashSet<IntPtr> visited,
+            HashSet<IntPtr> seen,
+            int depth)
+        {
+            if (inv == null || depth > MaxNestDepth) return 0;
+            IntPtr invPtr = Key(inv);
+            if (invPtr == IntPtr.Zero || !visited.Add(invPtr)) return 0;
+
+            var items = inv.itemList;
+            if (items == null) return 0;
+
+            int total = 0;
+            for (int i = 0, count = items.Count; i < count; i++)
+            {
+                var item = items[i];
+                if (item == null) continue;
+
+                if (IsCompatibleMagazine(itemMgr, item.itemId, weaponAttr, weaponAttrPtr))
+                {
+                    IntPtr ptr = Key(item);
+                    if (ptr != IntPtr.Zero && seen.Add(ptr))
+                    {
+                        int loaded = ItemData.GetMagazineAmmoNumber(item);
+                        if (loaded > 0)
+                            total += loaded;
+                    }
+                }
+
+                var child = item.inventoryData;
+                if (child != null && depth < MaxNestDepth)
+                {
+                    total += CountCompatibleMagazineAmmoRecursive(child, itemMgr, weaponAttr, weaponAttrPtr, visited, seen, depth + 1);
+                }
+            }
+
+            return total;
         }
 
         private static bool IsCompatibleMagazine(
@@ -368,17 +540,26 @@ namespace ZedZone.BetterReload
         {
             if (characterData == null) return;
 
-            var inventories = CollectCarriedInventories(characterData);
-            for (int i = 0; i < inventories.Count; i++)
+            var scratch = RentScratch();
+            try
             {
-                try
+                var inventories = scratch.Inventories;
+                CollectCarriedInventories(GetCarriedList(characterData), characterData, inventories, scratch.Visited);
+                for (int i = 0; i < inventories.Count; i++)
                 {
-                    inventories[i].RemoveEmptyAmmo();
+                    try
+                    {
+                        inventories[i].RemoveEmptyAmmo();
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.LogOnce("clean-empty-ammo", ex);
+                    }
                 }
-                catch (Exception ex)
-                {
-                    Plugin.LogOnce("clean-empty-ammo", ex);
-                }
+            }
+            finally
+            {
+                ReturnScratch(scratch);
             }
         }
     }

@@ -25,9 +25,12 @@ namespace ZedZone.BetterReload
     {
         public const string PluginGuid = "zedzone.betterreload";
         public const string PluginName = "Better Reload";
-        public const string PluginVersion = "1.1.1";
+        public const string PluginVersion = "1.1.2";
 
         internal static ManualLogSource Logs;
+        private Harmony _harmony;
+        private static GameController _cachedGameController;
+        private static IntPtr _cachedGameControllerPtr;
 
         internal static ConfigEntry<bool> Enabled;
         internal static ConfigEntry<bool> ShowNotifications;
@@ -95,16 +98,13 @@ namespace ZedZone.BetterReload
                 return;
             }
 
-            var harmony = new Harmony(PluginGuid);
+            _harmony = new Harmony(PluginGuid);
             int applied = 0;
             int skipped = 0;
 
             Type[] patchTypes =
             {
                 typeof(Patch_CharacterInput_Update),
-                typeof(Patch_GameInputManager_GetButtonDown),
-                typeof(Patch_GameInputManager_GetButton),
-                typeof(Patch_GameInputManager_GetButtonUp),
                 typeof(Patch_CharacterActionManager_OnLoadMagazineFinished),
                 typeof(Patch_CharacterActionManager_CancelPlayerAction),
                 typeof(Patch_CharacterActionManager_OnActionCancel),
@@ -122,14 +122,44 @@ namespace ZedZone.BetterReload
 
             foreach (var patchType in patchTypes)
             {
-                if (PatchOne(harmony, patchType))
+                if (PatchOne(_harmony, patchType))
                     applied++;
                 else
                     skipped++;
             }
 
-            int hooked = harmony.GetPatchedMethods().Count();
-            Log.LogInfo($"{PluginName} {PluginVersion}: {applied} patch group(s) applied, {skipped} skipped, {hooked} method(s) hooked.");
+            int nativeHooked = NativeInputHooks.Install(_harmony);
+            int hooked = _harmony.GetPatchedMethods().Count();
+            Log.LogInfo($"{PluginName} {PluginVersion}: {applied} patch group(s) applied, {skipped} skipped, {hooked} Harmony method(s) + {nativeHooked} native input hook(s).");
+        }
+
+        public override bool Unload()
+        {
+            ReloadCoordinator.ResetForUnload();
+            Patch_RangedWeaponInfoPanel_RefreshInventoryBullet.RestoreOverflowOnUnload();
+            Patch_RangedWeaponInfoPanel_RefreshInventoryBullet.Invalidate();
+            NativeInputHooks.Uninstall();
+            _harmony?.UnpatchSelf();
+            _harmony = null;
+            NestedAmmoHelper.ClearAllCaches();
+            _cachedGameController = null;
+            _cachedGameControllerPtr = IntPtr.Zero;
+            return true;
+        }
+
+        /// <summary>
+        /// 保持当前 GameController 托管包装强引用，避免弱引用包装在高频帧检查中被反复回收重建。
+        /// </summary>
+        internal static GameController GetGameController()
+        {
+            var inst = GameController.instance;
+            IntPtr ptr = inst == null ? IntPtr.Zero : inst.Pointer;
+            if (ptr != _cachedGameControllerPtr)
+            {
+                _cachedGameControllerPtr = ptr;
+                _cachedGameController = inst;
+            }
+            return _cachedGameController;
         }
 
         private static bool PatchOne(Harmony harmony, Type patchType)
@@ -150,7 +180,7 @@ namespace ZedZone.BetterReload
         {
             try
             {
-                var settings = GameController.instance?.gameSettings;
+                var settings = GetGameController()?.gameSettings;
                 if (settings != null)
                     return settings.gameLanguage == GameLanguage.SimplifiedChinese;
             }
@@ -167,7 +197,7 @@ namespace ZedZone.BetterReload
             if (!ShowNotifications.Value) return;
             try
             {
-                if (SystemNotificationPanel.instance == null) return;
+                if (SystemNotificationPanel._instance == null) return;
                 SystemNotificationPanel.ShowNotificationSafe(IsChinese() ? zh : en, playSound);
             }
             catch (Exception ex)

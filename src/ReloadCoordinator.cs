@@ -42,11 +42,23 @@ namespace ZedZone.BetterReload
         private static void ResetAll()
         {
             Patch_RangedWeaponInfoPanel_RefreshInventoryBullet.Invalidate();
+            NestedAmmoHelper.InvalidateLocalPlayerCache();
             ResetSession();
             ResetAutoReload();
             _trackedWeaponPtr = IntPtr.Zero;
             _wasNonEmpty = false;
         }
+
+        internal static void ResetForUnload()
+        {
+            _suppressVanillaKey = false;
+            _suppressedKey = KeyCode.None;
+            _suppressStartFrame = 0;
+            _lastPlayerPtr = IntPtr.Zero;
+            ResetAll();
+        }
+
+        internal static bool IsSuppressingVanillaKey => _suppressVanillaKey;
 
         internal static bool ShouldSuppressButton(string buttonName)
         {
@@ -72,7 +84,7 @@ namespace ZedZone.BetterReload
 
             if (input == null) return;
 
-            var gameCtrl = GameController.instance;
+            var gameCtrl = Plugin.GetGameController();
             if (gameCtrl == null)
             {
                 if (_lastPlayerPtr != IntPtr.Zero)
@@ -132,9 +144,12 @@ namespace ZedZone.BetterReload
 
             if (IsModifierHeld(modifier) && GameInputManager.GetKeyDown(trigger))
             {
-                _suppressVanillaKey = true;
-                _suppressedKey = trigger;
-                _suppressStartFrame = Time.frameCount;
+                if (NativeInputHooks.IsReady)
+                {
+                    _suppressVanillaKey = true;
+                    _suppressedKey = trigger;
+                    _suppressStartFrame = Time.frameCount;
+                }
 
                 HandleHotkeyPressed(input, player);
             }
@@ -183,22 +198,25 @@ namespace ZedZone.BetterReload
 
         internal static bool IsWeaponEmpty(BasicRangedWeapon weapon)
         {
-            if (weapon == null || weapon.weaponData == null || weapon.weaponAttr == null)
+            if (weapon == null) return false;
+            var weaponData = weapon.weaponData;
+            var weaponAttr = weapon.weaponAttr;
+            if (weaponData == null || weaponAttr == null)
                 return false;
 
-            if (weapon.weaponAttr.weaponType == RangedWeaponType.Bow)
+            if (weaponAttr.weaponType == RangedWeaponType.Bow)
                 return false;
 
-            var feeding = weapon.weaponAttr.feedingType;
+            var feeding = weaponAttr.feedingType;
             if (feeding == ItemAttr_RangedWeapon.FeedingType.Magazine ||
                 feeding == ItemAttr_RangedWeapon.FeedingType.BuiltIn)
             {
-                return BasicRangedWeapon.GetLoadedAmmo(weapon.weaponData) <= 0;
+                return BasicRangedWeapon.GetLoadedAmmo(weaponData) <= 0;
             }
 
             if (feeding == ItemAttr_RangedWeapon.FeedingType.LiquidContainer)
             {
-                return weapon.weaponData.rangedWeaponLiquidVolume <= 0.001f;
+                return weaponData.rangedWeaponLiquidVolume <= 0.001f;
             }
 
             return false;
@@ -247,6 +265,17 @@ namespace ZedZone.BetterReload
             HumanCharacterController player,
             GameController gameCtrl)
         {
+            if (!Plugin.AutoReloadOnEmpty.Value)
+            {
+                if (_trackedWeaponPtr != IntPtr.Zero || _pendingAutoReload)
+                {
+                    _trackedWeaponPtr = IntPtr.Zero;
+                    _wasNonEmpty = false;
+                    ResetAutoReload();
+                }
+                return;
+            }
+
             var weapon = player.rangedWeapon;
             if (weapon == null || weapon.weaponData == null || weapon.weaponAttr == null)
             {
@@ -313,7 +342,8 @@ namespace ZedZone.BetterReload
                 if (sameWeapon && isEmpty && CanStartWeaponAutoReload(input, player, weapon))
                 {
                     bool started = weapon.Reload();
-                    Plugin.LogVerbose($"Auto-reload triggered on empty weapon '{weapon.weaponData.GetItemName()}', started={started}.");
+                    if (Plugin.VerboseLog.Value)
+                        Plugin.LogVerbose($"Auto-reload triggered on empty weapon '{weapon.weaponData.GetItemName()}', started={started}.");
                 }
             }
         }
@@ -342,7 +372,7 @@ namespace ZedZone.BetterReload
             if (Time.timeScale <= 0f)
                 return false;
 
-            var gameCtrl = GameController.instance;
+            var gameCtrl = Plugin.GetGameController();
             if (gameCtrl != null && gameCtrl.isSoftPaused)
                 return false;
 
@@ -411,8 +441,9 @@ namespace ZedZone.BetterReload
                     return;
                 }
 
-                Plugin.LogVerbose(
-                    $"Started refilling '{sel.Magazine.GetItemName()}' ({sel.CurrentAmmo}/{sel.MaxAmmo}), tier={sel.Tier}, reserveAmmo={sel.AvailableAmmo}.");
+                if (Plugin.VerboseLog.Value)
+                    Plugin.LogVerbose(
+                        $"Started refilling '{sel.Magazine.GetItemName()}' ({sel.CurrentAmmo}/{sel.MaxAmmo}), tier={sel.Tier}, reserveAmmo={sel.AvailableAmmo}.");
                 return;
             }
 

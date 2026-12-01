@@ -1,11 +1,301 @@
 using System;
 using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using BepInEx.Unity.IL2CPP.Hook;
 using HarmonyLib;
+using Il2CppInterop.Common;
+using Il2CppInterop.Runtime;
+using Il2CppInterop.Runtime.Runtime;
 using UnityEngine;
 using UnityEngine.UI;
 
 namespace ZedZone.BetterReload
 {
+    /// <summary>
+    /// 使用原生钩子拦截 GameInputManager 按钮查询：未触发一键压弹快捷键时零分配直接转发原函数；
+    /// 若检测到其他模组已对任一目标打过 Harmony/原生补丁或原生挂钩失败，则整组原子回退到 HarmonyX 补丁以保证共存。
+    /// </summary>
+    internal static unsafe class NativeInputHooks
+    {
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate byte GetButtonNativeDelegate(IntPtr buttonName, IntPtr methodInfo);
+
+        private static volatile bool _unloading;
+
+        private static INativeDetour _detourGetButton;
+        private static INativeDetour _detourGetButtonDown;
+        private static INativeDetour _detourGetButtonUp;
+
+        private static GetButtonNativeDelegate _cbGetButton;
+        private static GetButtonNativeDelegate _cbGetButtonDown;
+        private static GetButtonNativeDelegate _cbGetButtonUp;
+
+        private static GetButtonNativeDelegate _origGetButton;
+        private static GetButtonNativeDelegate _origGetButtonDown;
+        private static GetButtonNativeDelegate _origGetButtonUp;
+
+        internal static bool IsNativeActive { get; private set; }
+        internal static bool IsReady { get; private set; }
+
+        internal static int Install(Harmony harmony)
+        {
+            _unloading = false;
+            IsNativeActive = false;
+            IsReady = false;
+
+            RuntimeHelpers.RunClassConstructor(typeof(GameInputManager).TypeHandle);
+
+            IntPtr ptrGet = IntPtr.Zero, ptrDown = IntPtr.Zero, ptrUp = IntPtr.Zero;
+            bool canUseNative =
+                TryResolveCleanNativeTarget(nameof(GameInputManager.GetButton), out ptrGet) &&
+                TryResolveCleanNativeTarget(nameof(GameInputManager.GetButtonDown), out ptrDown) &&
+                TryResolveCleanNativeTarget(nameof(GameInputManager.GetButtonUp), out ptrUp);
+
+            if (canUseNative)
+            {
+                _cbGetButton = GetButtonDetour;
+                _cbGetButtonDown = GetButtonDownDetour;
+                _cbGetButtonUp = GetButtonUpDetour;
+
+                if (TryApplyDetour(nameof(GameInputManager.GetButton), ptrGet, _cbGetButton, out _detourGetButton, out _origGetButton) &&
+                    TryApplyDetour(nameof(GameInputManager.GetButtonDown), ptrDown, _cbGetButtonDown, out _detourGetButtonDown, out _origGetButtonDown) &&
+                    TryApplyDetour(nameof(GameInputManager.GetButtonUp), ptrUp, _cbGetButtonUp, out _detourGetButtonUp, out _origGetButtonUp))
+                {
+                    IsNativeActive = true;
+                    IsReady = true;
+                    return 3;
+                }
+
+                // 任意一个原生入口失败则原子回滚全部原生钩子，避免半挂钩导致原版按键漏触发。
+                Uninstall();
+            }
+
+            if (harmony != null && InstallHarmonyFallback(harmony))
+            {
+                IsReady = true;
+                Plugin.Logs?.LogInfo("GameInputManager input isolation switched to Harmony fallback for mod coexistence.");
+            }
+            else
+            {
+                Plugin.Logs?.LogWarning("GameInputManager input isolation failed to install both native and Harmony hooks.");
+            }
+
+            return 0;
+        }
+
+        private static bool InstallHarmonyFallback(Harmony harmony)
+        {
+            Type[] fallbackTypes =
+            {
+                typeof(Patch_GameInputManager_GetButton_Fallback),
+                typeof(Patch_GameInputManager_GetButtonDown_Fallback),
+                typeof(Patch_GameInputManager_GetButtonUp_Fallback),
+            };
+
+            try
+            {
+                for (int i = 0; i < fallbackTypes.Length; i++)
+                    harmony.PatchAll(fallbackTypes[i]);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Logs?.LogWarning($"Harmony fallback for GameInputManager failed: {ex.Message}");
+                return false;
+            }
+        }
+
+        internal static void Uninstall()
+        {
+            _unloading = true;
+            IsNativeActive = false;
+            IsReady = false;
+
+            TryDisposeDetour(ref _detourGetButton, ref _cbGetButton, ref _origGetButton, nameof(GameInputManager.GetButton));
+            TryDisposeDetour(ref _detourGetButtonDown, ref _cbGetButtonDown, ref _origGetButtonDown, nameof(GameInputManager.GetButtonDown));
+            TryDisposeDetour(ref _detourGetButtonUp, ref _cbGetButtonUp, ref _origGetButtonUp, nameof(GameInputManager.GetButtonUp));
+        }
+
+        private static void TryDisposeDetour(
+            ref INativeDetour detour,
+            ref GetButtonNativeDelegate callback,
+            ref GetButtonNativeDelegate original,
+            string name)
+        {
+            if (detour == null) return;
+            try
+            {
+                detour.Dispose();
+                detour = null;
+                callback = null;
+                original = null;
+            }
+            catch (Exception ex)
+            {
+                // 解除失败时保留 detour、回调与原函数委托，保证后续原生跳入可安全透传而不发生空引用或悬垂回调。
+                Plugin.Logs?.LogWarning($"Failed to dispose native input hook {name}; keeping pass-through alive: {ex.Message}");
+            }
+        }
+
+        private static bool TryResolveCleanNativeTarget(string methodName, out IntPtr nativePtr)
+        {
+            nativePtr = IntPtr.Zero;
+            try
+            {
+                var method = AccessTools.Method(typeof(GameInputManager), methodName, new[] { typeof(string) });
+                if (method == null) return false;
+
+                if (Harmony.GetPatchInfo(method) != null)
+                {
+                    Plugin.Logs?.LogInfo($"Detected existing Harmony patch on GameInputManager.{methodName}; using Harmony chain.");
+                    return false;
+                }
+
+                var field = Il2CppInteropUtils.GetIl2CppMethodInfoPointerFieldForGeneratedMethod(method);
+                if (field == null) return false;
+
+                IntPtr methodInfoPtr = (IntPtr)field.GetValue(null);
+                if (methodInfoPtr == IntPtr.Zero) return false;
+
+                nativePtr = UnityVersionHandler.Wrap((Il2CppMethodInfo*)methodInfoPtr).MethodPointer;
+                if (nativePtr == IntPtr.Zero) return false;
+
+                if (HasNativeJumpPrologue(nativePtr))
+                {
+                    Plugin.Logs?.LogInfo($"Detected existing native detour on GameInputManager.{methodName}; using Harmony chain.");
+                    return false;
+                }
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Logs?.LogWarning($"Native input target check {methodName} failed: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static bool HasNativeJumpPrologue(IntPtr nativePtr)
+        {
+            byte b0 = *(byte*)nativePtr;
+            byte b1 = *((byte*)nativePtr + 1);
+            if (b0 == 0xE9 || b0 == 0xEB) return true;
+            if (b0 == 0xFF && b1 == 0x25) return true;
+            if ((b0 == 0x48 || b0 == 0x49) && b1 >= 0xB8 && b1 <= 0xBF) return true;
+            return false;
+        }
+
+        private static bool TryApplyDetour(
+            string methodName,
+            IntPtr nativePtr,
+            GetButtonNativeDelegate callback,
+            out INativeDetour detour,
+            out GetButtonNativeDelegate original)
+        {
+            detour = null;
+            original = null;
+            try
+            {
+                detour = INativeDetour.CreateAndApply(nativePtr, callback, out original);
+                return detour != null && original != null;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Logs?.LogWarning($"Native input hook {methodName} failed: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static byte GetButtonDetour(IntPtr buttonName, IntPtr methodInfo)
+        {
+            if (_unloading || !ReloadCoordinator.IsSuppressingVanillaKey)
+                return _origGetButton(buttonName, methodInfo);
+            return InvokeWithSuppression(buttonName, methodInfo, _origGetButton);
+        }
+
+        private static byte GetButtonDownDetour(IntPtr buttonName, IntPtr methodInfo)
+        {
+            if (_unloading || !ReloadCoordinator.IsSuppressingVanillaKey)
+                return _origGetButtonDown(buttonName, methodInfo);
+            return InvokeWithSuppression(buttonName, methodInfo, _origGetButtonDown);
+        }
+
+        private static byte GetButtonUpDetour(IntPtr buttonName, IntPtr methodInfo)
+        {
+            if (_unloading || !ReloadCoordinator.IsSuppressingVanillaKey)
+                return _origGetButtonUp(buttonName, methodInfo);
+            return InvokeWithSuppression(buttonName, methodInfo, _origGetButtonUp);
+        }
+
+        private static byte InvokeWithSuppression(IntPtr buttonName, IntPtr methodInfo, GetButtonNativeDelegate orig)
+        {
+            try
+            {
+                if (buttonName != IntPtr.Zero)
+                {
+                    string managedName = IL2CPP.Il2CppStringToManaged(buttonName);
+                    if (ReloadCoordinator.ShouldSuppressButton(managedName))
+                        return 0;
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogOnce("native-input-suppress", ex);
+            }
+
+            return orig(buttonName, methodInfo);
+        }
+    }
+
+    [HarmonyPatch(typeof(GameInputManager), nameof(GameInputManager.GetButton), new[] { typeof(string) })]
+    internal static class Patch_GameInputManager_GetButton_Fallback
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(string buttonName, ref bool __result)
+        {
+            if (!ReloadCoordinator.IsSuppressingVanillaKey) return true;
+            if (ReloadCoordinator.ShouldSuppressButton(buttonName))
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(GameInputManager), nameof(GameInputManager.GetButtonDown), new[] { typeof(string) })]
+    internal static class Patch_GameInputManager_GetButtonDown_Fallback
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(string buttonName, ref bool __result)
+        {
+            if (!ReloadCoordinator.IsSuppressingVanillaKey) return true;
+            if (ReloadCoordinator.ShouldSuppressButton(buttonName))
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(GameInputManager), nameof(GameInputManager.GetButtonUp), new[] { typeof(string) })]
+    internal static class Patch_GameInputManager_GetButtonUp_Fallback
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(string buttonName, ref bool __result)
+        {
+            if (!ReloadCoordinator.IsSuppressingVanillaKey) return true;
+            if (ReloadCoordinator.ShouldSuppressButton(buttonName))
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
     [HarmonyPatch(typeof(CharacterInput), nameof(CharacterInput.Update))]
     internal static class Patch_CharacterInput_Update
     {
@@ -20,51 +310,6 @@ namespace ZedZone.BetterReload
             {
                 Plugin.LogOnce("input-update", ex);
             }
-        }
-    }
-
-    [HarmonyPatch(typeof(GameInputManager), nameof(GameInputManager.GetButtonDown), new[] { typeof(string) })]
-    internal static class Patch_GameInputManager_GetButtonDown
-    {
-        [HarmonyPrefix]
-        private static bool Prefix(string buttonName, ref bool __result)
-        {
-            if (ReloadCoordinator.ShouldSuppressButton(buttonName))
-            {
-                __result = false;
-                return false;
-            }
-            return true;
-        }
-    }
-
-    [HarmonyPatch(typeof(GameInputManager), nameof(GameInputManager.GetButton), new[] { typeof(string) })]
-    internal static class Patch_GameInputManager_GetButton
-    {
-        [HarmonyPrefix]
-        private static bool Prefix(string buttonName, ref bool __result)
-        {
-            if (ReloadCoordinator.ShouldSuppressButton(buttonName))
-            {
-                __result = false;
-                return false;
-            }
-            return true;
-        }
-    }
-
-    [HarmonyPatch(typeof(GameInputManager), nameof(GameInputManager.GetButtonUp), new[] { typeof(string) })]
-    internal static class Patch_GameInputManager_GetButtonUp
-    {
-        [HarmonyPrefix]
-        private static bool Prefix(string buttonName, ref bool __result)
-        {
-            if (ReloadCoordinator.ShouldSuppressButton(buttonName))
-            {
-                __result = false;
-                return false;
-            }
-            return true;
         }
     }
 
@@ -131,9 +376,9 @@ namespace ZedZone.BetterReload
             if (!Plugin.EnableNestedAmmoFallback.Value) return;
             try
             {
-                if (__result == null) return;
+                if (__result == null || !NestedAmmoHelper.IsLocalPlayerCharacterData(m_characterData)) return;
                 int added = NestedAmmoHelper.AppendNestedAmmoItems(m_characterData, m_itemID, __result);
-                if (added > 0)
+                if (added > 0 && Plugin.VerboseLog.Value)
                     Plugin.LogVerbose($"Nested ammo fallback added {added} stack(s) for itemId={m_itemID}.");
             }
             catch (Exception ex)
@@ -156,10 +401,12 @@ namespace ZedZone.BetterReload
             if (__result || !Plugin.EnableNestedAmmoFallback.Value) return;
             try
             {
+                if (!NestedAmmoHelper.IsLocalPlayerCharacterData(characterData)) return;
                 if (NestedAmmoHelper.TryRemoveNestedItem(characterData, m_itemData, m_executeOnChange))
                 {
                     __result = true;
-                    Plugin.LogVerbose($"Nested ammo fallback removed itemId={m_itemData?.itemId}.");
+                    if (Plugin.VerboseLog.Value)
+                        Plugin.LogVerbose($"Nested ammo fallback removed itemId={m_itemData?.itemId}.");
                 }
             }
             catch (Exception ex)
@@ -178,11 +425,13 @@ namespace ZedZone.BetterReload
             if (__result != null || !Plugin.ReturnToNestedOriginalSlot.Value) return;
             try
             {
+                if (!NestedAmmoHelper.IsLocalPlayerCharacterData(characterData)) return;
                 var found = NestedAmmoHelper.FindOwnerInventoryRecursive(characterData, m_itemData);
                 if (found != null)
                 {
                     __result = found;
-                    Plugin.LogVerbose($"Resolved nested owner inventory for itemId={m_itemData?.itemId}.");
+                    if (Plugin.VerboseLog.Value)
+                        Plugin.LogVerbose($"Resolved nested owner inventory for itemId={m_itemData?.itemId}.");
                 }
             }
             catch (Exception ex)
@@ -201,10 +450,12 @@ namespace ZedZone.BetterReload
             if (__result || !Plugin.ReturnToNestedOriginalSlot.Value) return;
             try
             {
+                if (!NestedAmmoHelper.IsLocalPlayerCharacterData(m_characterData)) return;
                 if (NestedAmmoHelper.IsCarriedInventory(m_characterData, m_inventoryData))
                 {
                     __result = true;
-                    Plugin.LogVerbose("Recognized nested carried inventory as character-owned for vacated-slot return.");
+                    if (Plugin.VerboseLog.Value)
+                        Plugin.LogVerbose("Recognized nested carried inventory as character-owned for vacated-slot return.");
                 }
             }
             catch (Exception ex)
@@ -331,18 +582,45 @@ namespace ZedZone.BetterReload
             IntPtr WeaponData, IntPtr WeaponAttr, IntPtr ItemManager, bool IncludeMagAmmo,
             bool NestedAmmoFallback, HudReserveAmmoStyle Style);
 
+        private readonly record struct MagCacheKey(IntPtr CharacterData, IntPtr WeaponAttr, IntPtr ItemManager);
+
         private static ReserveKey _reserveKey;
         private static float _reserveTime;
         private static string _reserveText;
         private static string _renderedText;
         private static int _overflowTextId;
+        private static Text _overflowText;
         private static HorizontalWrapMode _originalOverflow;
+
+        // 仅做同帧去重：开火期高频调用已由 Prefix 零扫描短路，非开火期随原版 0.25s 轮询实时重算，杜绝拾取/卸弹匣后的显示滞后。
+        private static int _magCacheFrame = -1;
+        private static MagCacheKey _magCacheKey;
+        private static int _magCacheLooseAmmo;
+        private static int _magCacheAmmo;
 
         internal static void Invalidate()
         {
             _reserveKey = default;
             _reserveText = null;
             _renderedText = null;
+            _magCacheFrame = -1;
+        }
+
+        internal static void RestoreOverflowOnUnload()
+        {
+            try
+            {
+                if (_overflowText != null)
+                    RestoreOverflow(_overflowText);
+                else if (_overflowTextId != 0 && RangedWeaponInfoPanel._instance != null)
+                    RestoreOverflow(RangedWeaponInfoPanel._instance.gunAmmoText);
+            }
+            catch { }
+            finally
+            {
+                _overflowText = null;
+                _overflowTextId = 0;
+            }
         }
 
         [HarmonyPrefix]
@@ -391,7 +669,9 @@ namespace ZedZone.BetterReload
         {
             // HarmonyX 跳过原方法时仍会执行后缀，此时文本已经是最终值。
             if (!__runOriginal) return;
-            Invalidate();
+            _reserveKey = default;
+            _reserveText = null;
+            _renderedText = null;
 
             try
             {
@@ -411,9 +691,28 @@ namespace ZedZone.BetterReload
                     return;
                 }
 
-                int magAmmo = state.Key.IncludeMagAmmo && state.Attr.feedingType == ItemAttr_RangedWeapon.FeedingType.Magazine
-                    ? NestedAmmoHelper.CountCompatibleMagazineAmmo(state.Character, state.Attr)
-                    : 0;
+                float now = Time.unscaledTime;
+                int magAmmo = 0;
+                if (state.Key.IncludeMagAmmo && state.Attr.feedingType == ItemAttr_RangedWeapon.FeedingType.Magazine)
+                {
+                    int frame = Time.frameCount;
+                    var magKey = new MagCacheKey(state.Key.CharacterData, state.Key.WeaponAttr, state.Key.ItemManager);
+                    if (_magCacheFrame == frame &&
+                        magKey == _magCacheKey &&
+                        looseAmmo == _magCacheLooseAmmo)
+                    {
+                        magAmmo = _magCacheAmmo;
+                    }
+                    else
+                    {
+                        magAmmo = NestedAmmoHelper.CountCompatibleMagazineAmmo(state.Character, state.Attr);
+                        _magCacheFrame = frame;
+                        _magCacheKey = magKey;
+                        _magCacheLooseAmmo = looseAmmo;
+                        _magCacheAmmo = magAmmo;
+                    }
+                }
+
                 bool split = magAmmo > 0 && state.Key.Style == HudReserveAmmoStyle.Split;
                 UpdateOverflow(text, split);
 
@@ -432,7 +731,7 @@ namespace ZedZone.BetterReload
                 }
 
                 _reserveKey = state.Key;
-                _reserveTime = Time.unscaledTime;
+                _reserveTime = now;
                 _reserveText = reserve;
                 _renderedText = desired;
             }
@@ -466,7 +765,7 @@ namespace ZedZone.BetterReload
             var characterData = character.characterData;
             if (characterData == null || characterData.deadFlag || character.netDeadFlag) return false;
 
-            var game = GameController.instance;
+            var game = Plugin.GetGameController();
             if (game != null && game.weaponTestMode) return false;
 
             var key = new ReserveKey(panel.Pointer, text.Pointer, character.Pointer, characterData.Pointer,
@@ -501,6 +800,7 @@ namespace ZedZone.BetterReload
             // 只记录本模组实际改动的组件，切回合并时恢复它原有的换行方式。
             text.horizontalOverflow = HorizontalWrapMode.Overflow;
             _overflowTextId = text.GetInstanceID();
+            _overflowText = text;
             _originalOverflow = current;
         }
 
@@ -512,6 +812,7 @@ namespace ZedZone.BetterReload
             if (text.horizontalOverflow == HorizontalWrapMode.Overflow)
                 text.horizontalOverflow = _originalOverflow;
             _overflowTextId = 0;
+            _overflowText = null;
         }
     }
 }
