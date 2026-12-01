@@ -13,6 +13,9 @@ namespace ZedZone.BetterReload
         private static bool _ourSessionActive;
         private static bool _pendingContinue;
         private static float _pendingContinueAt;
+        private static bool _restoreWeaponAfterSession;
+        private static bool _pendingRestoreWeapon;
+        private static float _pendingRestoreSetAt;
         private static IntPtr _lastPlayerPtr;
 
         private static bool _suppressVanillaKey;
@@ -25,11 +28,23 @@ namespace ZedZone.BetterReload
         private static IntPtr _pendingAutoReloadWeaponPtr;
         private static float _pendingAutoReloadAt;
 
-        internal static void ResetSession()
+        internal static void ResetSession(bool preserveWeaponRestore = false)
         {
+            if (preserveWeaponRestore && _ourSessionActive && _restoreWeaponAfterSession)
+            {
+                _pendingRestoreWeapon = true;
+                _pendingRestoreSetAt = Time.unscaledTime;
+            }
+
             _ourSessionActive = false;
             _pendingContinue = false;
             _pendingContinueAt = 0f;
+            _restoreWeaponAfterSession = false;
+            if (!preserveWeaponRestore)
+            {
+                _pendingRestoreWeapon = false;
+                _pendingRestoreSetAt = 0f;
+            }
         }
 
         private static void ResetAutoReload()
@@ -124,8 +139,15 @@ namespace ZedZone.BetterReload
                 }
                 else
                 {
-                    _ourSessionActive = false;
+                    ResetSession(preserveWeaponRestore: true);
                 }
+            }
+
+            // 原版 ReloadMagazineAction 会调用 HolsterWeapon 收枪但结束时不自动拔出；
+            // 等动作管理器彻底清理完毕后在下一轮更新把压弹前手持的武器恢复出来。
+            if (_pendingRestoreWeapon)
+            {
+                TickPendingWeaponRestore(player, gameCtrl);
             }
 
             if (!GameInputManager.inputAllowed ||
@@ -414,11 +436,75 @@ namespace ZedZone.BetterReload
             return true;
         }
 
+        private static void TickPendingWeaponRestore(HumanCharacterController player, GameController gameCtrl)
+        {
+            if (Time.timeScale <= 0f || (gameCtrl != null && gameCtrl.isSoftPaused))
+                return;
+
+            var actionMgr = CharacterActionManager.instance;
+            if (actionMgr != null && actionMgr.HasPlayerAction())
+            {
+                // 若压弹标记已结束但动作槽仍被其他新动作（如进食、包扎）占用，则取消待恢复，避免事后误拔枪。
+                if (!player.reloadingMagazineFlag && Time.unscaledTime - _pendingRestoreSetAt > 0.35f)
+                {
+                    _pendingRestoreWeapon = false;
+                    _pendingRestoreSetAt = 0f;
+                }
+                return;
+            }
+            if (player.reloadingMagazineFlag)
+                return;
+
+            _pendingRestoreWeapon = false;
+            _pendingRestoreSetAt = 0f;
+            TryRestoreHolsteredWeapon(player, gameCtrl);
+        }
+
+        private static void TryRestoreHolsteredWeapon(HumanCharacterController player, GameController gameCtrl)
+        {
+            if (Plugin.RestoreWeaponAfterReload == null || !Plugin.RestoreWeaponAfterReload.Value)
+                return;
+            if (Time.timeScale <= 0f || (gameCtrl != null && gameCtrl.isSoftPaused))
+                return;
+            if (player == null || !player.isPlayer || player.characterData == null)
+                return;
+            if (player.deadFlag || player.characterData.deadFlag || player.netDeadFlag)
+                return;
+            if (player.netDownedFlag || player.impactKnockdownActive || player.IsNetImpactDowned)
+                return;
+            if (player.isDriving || player.drivingVehicle != null)
+                return;
+            if (player.isSleeping || player.isFishing || player.isBuildingObject)
+                return;
+            if (player.weaponHolsteredByDowned ||
+                player.weaponHolsteredByImpactKnockdown ||
+                player.weaponHolsteredByVoxelBuild ||
+                player.weaponHolsteredByLaserCannon ||
+                player.weaponHolsteredByJumpOver ||
+                player.weaponHolsteredByAid ||
+                player.weaponHolsteredByPetDog ||
+                player.weaponHolsteredByGroundSpray)
+                return;
+            if (player.reloadingMagazineFlag || !player.holsterWeapon || player.weaponData == null)
+                return;
+
+            try
+            {
+                player.RestoreHolsteredWeapon();
+                if (Plugin.VerboseLog.Value)
+                    Plugin.LogVerbose("Restored weapon after quick magazine reload session.");
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogOnce("restore-weapon", ex);
+            }
+        }
+
         private static void TryStartReload(HumanCharacterController player, bool isAutoContinue)
         {
             var sel = MagazineSelector.SelectBestMagazine(
                 player,
-                Plugin.IncludeOtherMagazines.Value,
+                Plugin.MagazineScope.Value,
                 Plugin.PreferEmptiestFirst.Value);
 
             if (sel.Status == SelectionStatus.Found)
@@ -426,18 +512,27 @@ namespace ZedZone.BetterReload
                 var actionMgr = CharacterActionManager.instance;
                 if (actionMgr == null)
                 {
-                    ResetSession();
+                    ResetSession(preserveWeaponRestore: isAutoContinue);
                     return;
                 }
 
+                // 仅在一轮压弹开始时记录是否正手持武器；连续压多个弹匣期间保持该标记，避免中途反复拔枪收枪。
+                bool hadWeaponOut = !isAutoContinue
+                    ? (!player.holsterWeapon && player.weaponData != null)
+                    : _restoreWeaponAfterSession;
+
                 _ourSessionActive = true;
                 _pendingContinue = false;
+                _pendingRestoreWeapon = false;
+                _restoreWeaponAfterSession = Plugin.RestoreWeaponAfterReload != null
+                    && Plugin.RestoreWeaponAfterReload.Value
+                    && hadWeaponOut;
 
                 actionMgr.ReloadMagazineAction(player, sel.Magazine, null);
 
                 if (!actionMgr.HasPlayerAction() && !player.reloadingMagazineFlag)
                 {
-                    _ourSessionActive = false;
+                    ResetSession(preserveWeaponRestore: isAutoContinue);
                     return;
                 }
 
@@ -447,7 +542,10 @@ namespace ZedZone.BetterReload
                 return;
             }
 
-            _ourSessionActive = false;
+            bool shouldRestoreNow = isAutoContinue && _restoreWeaponAfterSession;
+            ResetSession();
+            if (shouldRestoreNow)
+                TryRestoreHolsteredWeapon(player, Plugin.GetGameController());
 
             if (isAutoContinue) return;
 
@@ -482,7 +580,7 @@ namespace ZedZone.BetterReload
             }
             else
             {
-                _ourSessionActive = false;
+                ResetSession(preserveWeaponRestore: true);
             }
 
             // 散弹转入弹匣后立即重算，无论动作是快捷键发起还是手动发起。
@@ -493,14 +591,14 @@ namespace ZedZone.BetterReload
 
         internal static void OnCancelPlayerActionPrefix()
         {
-            ResetSession();
+            ResetSession(preserveWeaponRestore: true);
         }
 
         internal static void OnActionCanceled(CharacterActionData cad)
         {
             if (cad == null || cad.character == null || cad.character.isPlayer)
             {
-                ResetSession();
+                ResetSession(preserveWeaponRestore: true);
             }
         }
     }

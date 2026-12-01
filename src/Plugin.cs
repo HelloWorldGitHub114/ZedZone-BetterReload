@@ -17,6 +17,13 @@ namespace ZedZone.BetterReload
         Split
     }
 
+    public enum MagazineReloadScope
+    {
+        EquippedWeapons,
+        ActiveWeaponOnly,
+        AllMagazines
+    }
+
     /// <summary>
     /// 换弹增强插件入口：提供快捷键一键压弹、打空自动换弹、多层套包弹匣原位归回与 HUD 弹匣备弹统计。
     /// </summary>
@@ -25,7 +32,7 @@ namespace ZedZone.BetterReload
     {
         public const string PluginGuid = "zedzone.betterreload";
         public const string PluginName = "Better Reload";
-        public const string PluginVersion = "1.1.2";
+        public const string PluginVersion = "1.1.3";
 
         internal static ManualLogSource Logs;
         private Harmony _harmony;
@@ -40,7 +47,8 @@ namespace ZedZone.BetterReload
         internal static ConfigEntry<KeyCode> ModifierKey;
 
         internal static ConfigEntry<bool> AutoContinue;
-        internal static ConfigEntry<bool> IncludeOtherMagazines;
+        internal static ConfigEntry<bool> RestoreWeaponAfterReload;
+        internal static ConfigEntry<MagazineReloadScope> MagazineScope;
         internal static ConfigEntry<bool> PreferEmptiestFirst;
         internal static ConfigEntry<bool> EnableNestedAmmoFallback;
 
@@ -72,8 +80,10 @@ namespace ZedZone.BetterReload
 
             AutoContinue = Config.Bind("Behavior", "AutoContinue", true,
                 "当前弹匣压满后自动继续装填下一个未满弹匣。");
-            IncludeOtherMagazines = Config.Bind("Behavior", "IncludeOtherMagazines", true,
-                "当前及已装备枪械没有未满弹匣时，继续装填背包内其它任意型号的未满弹匣。");
+            RestoreWeaponAfterReload = Config.Bind("Behavior", "RestoreWeaponAfterReload", true,
+                "一键压弹结束或中断后自动重新拔出压弹前手持的武器（压弹前本就徒手则保持徒手）。");
+            MagazineScope = Config.Bind("Behavior", "MagazineScope", MagazineReloadScope.EquippedWeapons,
+                "一键压弹筛选范围：EquippedWeapons 仅已装备枪械（默认，优先当前手持，拿近战或徒手时也可压武器栏内枪械，不碰杂牌弹匣）；ActiveWeaponOnly 仅当前手持枪械；AllMagazines 包含背包内其它任意型号弹匣。");
             PreferEmptiestFirst = Config.Bind("Behavior", "PreferEmptiestFirst", true,
                 "同优先级下优先装填剩余子弹最少的弹匣；关闭则优先补满最接近满弹的弹匣。");
             EnableNestedAmmoFallback = Config.Bind("Behavior", "EnableNestedAmmoFallback", true,

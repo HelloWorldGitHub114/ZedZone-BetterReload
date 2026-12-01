@@ -29,7 +29,7 @@ namespace ZedZone.BetterReload
     {
         internal static SelectionResult SelectBestMagazine(
             HumanCharacterController player,
-            bool includeOtherMagazines,
+            MagazineReloadScope scope,
             bool preferEmptiestFirst)
         {
             var result = new SelectionResult { Status = SelectionStatus.NoNonFullMagazines };
@@ -73,7 +73,7 @@ namespace ZedZone.BetterReload
                     if (loaded >= magAttr.magazineSize)
                         continue;
 
-                    int tier = ResolveTier(magAttr, activeWeaponAttr, equippedWeaponAttrs, includeOtherMagazines);
+                    int tier = ResolveTier(magAttr, activeWeaponAttr, equippedWeaponAttrs, scope);
                     if (tier < 0) continue;
 
                     if (!ammoCache.TryGetValue(magAttr.ammoId, out int availableAmmo))
@@ -124,13 +124,14 @@ namespace ZedZone.BetterReload
 
         private static ItemAttr_RangedWeapon ResolveActiveWeaponAttr(HumanCharacterController player, ItemManager itemMgr)
         {
-            if (player.rangedWeapon != null && player.rangedWeapon.weaponAttr != null)
+            var currentWeapon = player.weaponData ?? player.characterData?.characterEquipmentData?.currentWeaponItemData;
+            if (currentWeapon != null)
+                return itemMgr.GetItemAttrById(currentWeapon.itemId)?.TryCast<ItemAttr_RangedWeapon>();
+
+            if (player.rangedWeapon != null && player.rangedWeapon.isActiveAndEnabled && player.rangedWeapon.weaponAttr != null)
                 return player.rangedWeapon.weaponAttr;
 
-            var currentWeapon = player.characterData?.characterEquipmentData?.currentWeaponItemData;
-            if (currentWeapon == null) return null;
-
-            return itemMgr.GetItemAttrById(currentWeapon.itemId)?.TryCast<ItemAttr_RangedWeapon>();
+            return null;
         }
 
         private static List<ItemAttr_RangedWeapon> ResolveEquippedWeaponAttrs(CharacterData characterData, ItemManager itemMgr)
@@ -156,10 +157,13 @@ namespace ZedZone.BetterReload
             ItemAttr_Magazine magAttr,
             ItemAttr_RangedWeapon activeWeaponAttr,
             List<ItemAttr_RangedWeapon> equippedWeaponAttrs,
-            bool includeOtherMagazines)
+            MagazineReloadScope scope)
         {
             if (activeWeaponAttr != null && magAttr.IsMagazineFit(activeWeaponAttr))
                 return 0;
+
+            if (scope == MagazineReloadScope.ActiveWeaponOnly)
+                return -1;
 
             for (int i = 0; i < equippedWeaponAttrs.Count; i++)
             {
@@ -167,7 +171,7 @@ namespace ZedZone.BetterReload
                     return 1;
             }
 
-            return includeOtherMagazines ? 2 : -1;
+            return scope == MagazineReloadScope.AllMagazines ? 2 : -1;
         }
 
         private static bool IsBetterCandidate(SelectionResult cand, SelectionResult best, bool preferEmptiestFirst)

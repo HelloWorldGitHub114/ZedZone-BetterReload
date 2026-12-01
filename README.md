@@ -10,11 +10,11 @@ An all-in-one reload QoL suite for ZED ZONE featuring hotkey magazine refilling 
 
 ### 1. 快捷键一键压弹 / Quick Magazine Refill (`Alt + R`)
 - **不开背包直接压弹**：按下快捷键直接挑选身上（含多层套包）最合适的未满弹匣，触发原版压弹读条、动作动画、音效与技能加成；同时屏蔽组合键对原版 `R` 键换弹/滚轮的误触发。
-- **三档智能选匣**：
+- **智能选匣与范围可控**：
   1. 优先装填适配**当前手持枪械**的未满弹匣；
-  2. 其次装填适配**武器栏其它已装备枪械**的未满弹匣；
-  3. 最后装填背包内**其它任意型号**的未满弹匣（可在配置中关闭）。
-- **自动连压与原生打断**：默认开启 `AutoContinue`，一个弹匣压满后自动无缝接续下一个未满弹匣；压弹途中按原版取消键（`F`）中断动作时也会自动停止连压。
+  2. 其次装填适配**武器栏其它已装备枪械**的未满弹匣（手持近战或徒手时也可直接为背上的主副枪压弹）；
+  3. 默认跳过背包里搜刮到的杂牌弹匣，如需连同其它任意型号弹匣一起压满，可在配置中将 `MagazineScope` 设为 `AllMagazines`（也可设为 `ActiveWeaponOnly` 仅压当前手持枪）。
+- **自动连压、原版打断与自动拔枪**：默认开启 `AutoContinue`，一个弹匣压满后自动无缝接续下一个未满弹匣；压弹结束或按 `F` 中断后会自动恢复压弹前手持的武器（压弹前本就徒手则保持徒手）。
 - **多层套包全兼容**：递归扫描主背包、穿戴装备容器与多层子背包内的弹匣和子弹，通过对象指针去重，推荐搭配同系列 [《更好的套包 / Better Nested Bags》](https://steamcommunity.com/sharedfiles/filedetails/?id=3843482219) 无缝使用；单独安装本模组时也自带弹药取用与空堆清理兜底。
 - **双语轻量提示**：缺对应子弹或无未满弹匣时，按游戏当前语言显示简短右下角提示。
 
@@ -61,7 +61,8 @@ BepInEx\config\zedzone.betterreload.cfg
 | `Hotkey` | `TriggerKey` | `R` | 一键压弹主触发键（支持 `T`、`K` 或鼠标侧键 `Mouse3`、`Mouse4` 等 Unity `KeyCode`） |
 | `Hotkey` | `ModifierKey` | `LeftAlt` | 修饰键（设为 `None` 可改为纯单键/纯侧键触发） |
 | `Behavior` | `AutoContinue` | `true` | 压满当前弹匣后自动继续压下一个未满弹匣 |
-| `Behavior` | `IncludeOtherMagazines` | `true` | 手持与装备栏枪械弹匣都满后，继续装填背包内其它型号弹匣 |
+| `Behavior` | `RestoreWeaponAfterReload` | `true` | 一键压弹结束或中断后自动重新拔出压弹前手持的武器（原本徒手则保持徒手） |
+| `Behavior` | `MagazineScope` | `EquippedWeapons` | 压弹筛选范围：`EquippedWeapons` 仅已装备枪械（默认）、`ActiveWeaponOnly` 仅当前手持枪械、`AllMagazines` 包含背包内其它任意型号弹匣 |
 | `Behavior` | `PreferEmptiestFirst` | `true` | 同优先级下优先压剩余子弹最少的弹匣；`false` 则优先补最接近满的弹匣 |
 | `Behavior` | `EnableNestedAmmoFallback` | `true` | 内置多层子背包弹药查找、扣除与空堆清理兜底 |
 | `AutoReload` | `AutoReloadOnEmpty` | `true` | 打空最后一发或空仓点击开火时自动触发换弹 |
